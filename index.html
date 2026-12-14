@@ -696,11 +696,19 @@ footer button{margin-left:6px;}
         <input type="text" id="f_cat" list="catList" placeholder="ex: Alimentação" required>
         <datalist id="catList"></datalist>
       </div>
-      <div class="field"><label>Valor (R$)</label><input type="number" id="f_val" step="0.01" placeholder="0,00" title="Aceita valor negativo (ex.: reembolso ou estorno lançado como débito negativo)" required></div>
+      <div class="field"><label>Valor (R$)</label><input type="number" id="f_val" step="0.01" placeholder="0,00" title="Aceita valor negativo (ex.: reembolso ou estorno lançado como débito negativo). Com holerite em PDF anexado, pode ficar em branco: usa o líquido do PDF."></div>
       <div class="field"><label>Descrição</label><input type="text" id="f_desc" placeholder="opcional"></div>
       <div class="field"><label>Sub-conta</label><input type="text" id="f_sub" list="subList" placeholder="opcional, ex: Netflix"></div>
       <datalist id="subList"></datalist>
-      <button type="submit" class="btn-primary">+ Adicionar</button>
+      <button type="submit" class="btn-primary" id="f_submit" style="order:1;">+ Adicionar</button>
+      <div class="field" style="grid-column:1/-1;order:2;">
+        <label>Comprovante / holerite (PDF) — opcional</label>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <input type="file" id="f_receipt" accept="application/pdf" style="max-width:340px;">
+          <button type="button" class="btn-secondary" id="f_receipt_clear" style="display:none;">Remover PDF</button>
+          <span id="f_receipt_info" style="font-size:12px;color:var(--text-muted);">Em <b>Salário</b>, o holerite (PDF) é lido e o lançamento já é desmembrado em Salário, INSS, IRRF, Empréstimo etc., como na importação do extrato.</span>
+        </div>
+      </div>
     </form>
   </div>
 
@@ -3883,9 +3891,58 @@ async function runExtraSync(){
 
 /* ============ Event wiring ============ */
 let __eventsWired = false;
+
+/* PDF anexado ao "Novo lançamento": comprovante simples ou holerite (desmembrado se a categoria for Salário). */
+let entryReceipt = { file:null, blocks:null, depositDate:null };
+function resetEntryReceipt(){
+  entryReceipt = { file:null, blocks:null, depositDate:null };
+  const inp = document.getElementById('f_receipt'); if(inp) inp.value = '';
+  const clr = document.getElementById('f_receipt_clear'); if(clr) clr.style.display = 'none';
+  const info = document.getElementById('f_receipt_info');
+  if(info) info.innerHTML = 'Em <b>Salário</b>, o holerite (PDF) é lido e o lançamento já é desmembrado em Salário, INSS, IRRF, Empréstimo etc., como na importação do extrato.';
+}
+async function handleEntryReceiptFile(file){
+  const info = document.getElementById('f_receipt_info');
+  const clr = document.getElementById('f_receipt_clear');
+  entryReceipt = { file, blocks:null, depositDate:null };
+  clr.style.display = '';
+  info.textContent = 'Lendo PDF…';
+  try{
+    await loadPdfJs();
+    const parsed = parsePayslipText(await extractPdfText(await file.arrayBuffer()));
+    if(!parsed.blocks.length){
+      info.textContent = `${file.name} — anexado como comprovante (não é um holerite reconhecido; não será desmembrado).`;
+      return;
+    }
+    entryReceipt.blocks = parsed.blocks;
+    entryReceipt.depositDate = parsed.depositDate;
+    const b = parsed.blocks[0];
+    const liq = b.liquido ? parseBRL(b.liquido) : null;
+    info.innerHTML = `${file.name} — <b>holerite reconhecido</b>: ${parsed.blocks.length} bloco(s), ${b.entries.length} evento(s)${liq!=null?`, líquido ${fmtBRL(liq)}`:''}. Com categoria <b>Salário</b>, será desmembrado ao adicionar.`;
+    // Facilita o preenchimento: categoria/valor/data vindos do holerite, só se estiverem em branco.
+    const catEl = document.getElementById('f_cat'), valEl = document.getElementById('f_val');
+    if(!catEl.value.trim()) catEl.value = 'Salário';
+    if(/^sal[aá]rio$/i.test(catEl.value.trim())){
+      if(!valEl.value && liq!=null && parsed.blocks.length===1) valEl.value = liq.toFixed(2);
+      document.querySelectorAll('#entryForm .dc-btn').forEach(x=>x.classList.remove('active'));
+      document.querySelector('#entryForm .dc-btn.C').classList.add('active');
+      if(parsed.depositDate && parsed.blocks.length===1 && document.getElementById('f_date').value===todayISO())
+        document.getElementById('f_date').value = ddmmyyyyToISO(parsed.depositDate);
+    }
+  }catch(err){
+    console.error('entry receipt parse failed', err);
+    info.textContent = `${file.name} — anexado como comprovante (não consegui ler o conteúdo).`;
+  }
+}
+
 function wireEvents(){
   if(__eventsWired) return;
   __eventsWired = true;
+  document.getElementById('f_receipt').addEventListener('change', (e)=>{
+    const file = e.target.files[0];
+    if(file) handleEntryReceiptFile(file); else resetEntryReceipt();
+  });
+  document.getElementById('f_receipt_clear').addEventListener('click', resetEntryReceipt);
   wireReconEvents();
   wireCmpEvents();
   wireBonEvents();
@@ -3906,18 +3963,62 @@ function wireEvents(){
     const val = parseFloat(document.getElementById('f_val').value);
     const desc = document.getElementById('f_desc').value.trim();
     const sub = document.getElementById('f_sub').value.trim();
-    if(!cat || isNaN(val) || val===0){ showToast('Preencha categoria e valor (diferente de zero).'); return; }
-    if(!STATE.cats.includes(cat)){ STATE.cats.push(cat); }
-    const newTx = { id: nextId++, date, acc, dc, cat, val, desc, sub };
-    STATE.tx.push(newTx);
-    markTxDirty(newTx.id);
-    await persistTx();
-    await runExtraSync();
+    const rec = entryReceipt; // PDF anexado (comprovante ou holerite), se houver
+    const isSalaryCat = /^sal[aá]rio$/i.test(cat);
+    const usePayslip = !!(rec.file && isSalaryCat && rec.blocks && rec.blocks.length);
+    if(!cat || (!usePayslip && (isNaN(val) || val===0))){ showToast('Preencha categoria e valor (diferente de zero).'); return; }
+    const submitBtn = document.getElementById('f_submit');
+    let added = 0, receiptMsg = '';
+    submitBtn.disabled = true;
+    try{
+      if(usePayslip){
+        // Mesmo desmembramento da importação do extrato (botão 📎 PDF): escolhe o bloco do
+        // holerite cujo líquido é o mais próximo do valor digitado e gera uma linha por
+        // evento (Salário, INSS, IRRF, Empréstimo, ...), todas na conta e data escolhidas.
+        let best = rec.blocks[0], bestDiff = Infinity;
+        rec.blocks.forEach(b=>{
+          const liq = b.liquido ? parseBRL(b.liquido) : null;
+          if(liq==null) return;
+          const diff = isNaN(val) ? 0 : Math.abs(liq - val);
+          if(diff<bestDiff){ bestDiff=diff; best=b; }
+        });
+        const parts = transformPayslipBlock(best);
+        const sum = round2(parts.reduce((s,p)=> s + (p.dc==='C'?p.val:-p.val), 0));
+        const liq = best.liquido ? parseBRL(best.liquido) : null;
+        if(liq!=null && !isNaN(val) && Math.abs(liq-val)>=0.02 &&
+           !confirm(`O líquido do holerite (${fmtBRL(liq)}) é diferente do valor digitado (${fmtBRL(val)}). Desmembrar mesmo assim pelo holerite?`)) return;
+        if(liq!=null && Math.abs(sum-liq)>=0.02 &&
+           !confirm(`A soma dos itens desmembrados (${fmtBRL(sum)}) não bate com o líquido do PDF (${fmtBRL(liq)}). Lançar mesmo assim?`)) return;
+        const receiptUrl = (await uploadReceiptFile(rec.file)) || '';
+        parts.forEach(p=>{
+          const pcat = p.cat || 'Sem categoria';
+          if(!STATE.cats.includes(pcat)) STATE.cats.push(pcat);
+          const id = nextId++;
+          STATE.tx.push({ id, date, acc, dc:p.dc, cat:pcat, val:p.val, desc:p.standaloneDesc||p.label, sub:'', receiptUrl });
+          markTxDirty(id);
+          added++;
+        });
+        receiptMsg = receiptUrl ? ' com holerite anexado' : '';
+      } else {
+        if(!STATE.cats.includes(cat)){ STATE.cats.push(cat); }
+        const receiptUrl = rec.file ? ((await uploadReceiptFile(rec.file)) || '') : '';
+        const newTx = { id: nextId++, date, acc, dc, cat, val, desc, sub, receiptUrl };
+        STATE.tx.push(newTx);
+        markTxDirty(newTx.id);
+        added = 1;
+        if(receiptUrl) receiptMsg = ' com comprovante anexado';
+      }
+      await persistTx();
+      await runExtraSync();
+    } finally { submitBtn.disabled = false; }
     document.getElementById('entryForm').reset();
+    resetEntryReceipt();
     document.getElementById('f_date').value = todayISO();
     document.querySelectorAll('#entryForm .dc-btn').forEach(b=>b.classList.remove('active'));
     document.querySelector('#entryForm .dc-btn.D').classList.add('active');
-    showToast('Lançamento adicionado.');
+    showToast(added>1 ? `${added} lançamentos do holerite adicionados${receiptMsg}.` : `Lançamento adicionado${receiptMsg}.`);
+    renderCatDatalist();
+    renderSubDatalist();
     refreshUI();
     refreshFinancing();
     refreshLoans();
